@@ -6,9 +6,13 @@ from dateutil.relativedelta import relativedelta
 
 from backend.config import INDIA_TZ
 from backend.schemas import (
+    AssessQuote,
+    AssessResponse,
     ExtractionResponse,
+    GeminiAssessOutput,
     GeminiExtractionOutput,
     ReturnStatus,
+    Verdict,
     WarrantyClause,
     WarrantyStatus,
     WarrantyTextSource,
@@ -281,5 +285,163 @@ def build_extraction_response(
         todayIst=today_ist.isoformat(),
         serialMismatch=serial_mismatch,
         unverifiedQuotesRemoved=removed_count,
+        modelUsed=model_used,
+    )
+
+
+# ---------- Fault Assessment Verification (Step 3) ----------
+
+_VALID_VERDICTS: frozenset[str] = frozenset(
+    {"Potentially covered", "Likely excluded", "Cannot tell"}
+)
+
+
+def recalculate_warranty_status(
+    *,
+    purchase_date_str: Optional[str],
+    warranty_months: Optional[int],
+    warranty_expiry_str: Optional[str],
+    today_ist: Optional[date] = None,
+) -> tuple[Optional[str], Optional[int], WarrantyStatus, date]:
+    """Recalculate warranty expiry, days left, and status in India time (Asia/Kolkata).
+
+    Prefers purchaseDate + warrantyMonths (with relativedelta for month ends);
+    falls back to warrantyExpiry if purchaseDate/warrantyMonths aren't supplied.
+    """
+    if today_ist is None:
+        today_ist = datetime.now(INDIA_TZ).date()
+
+    parsed_purchase, _ = _validate_iso_date(purchase_date_str, today_ist)
+    valid_months = _validate_non_negative_int(warranty_months, max_value=240)
+
+    expiry_date: Optional[date] = None
+    if parsed_purchase is not None and valid_months is not None:
+        expiry_date = parsed_purchase + relativedelta(months=valid_months)
+    else:
+        parsed_expiry, _ = _validate_iso_date(warranty_expiry_str, today_ist)
+        # Allow past/valid expiry dates even up to a decade ahead
+        if parsed_expiry is not None:
+            expiry_date = parsed_expiry
+        else:
+            raw_exp = _clean_str(warranty_expiry_str)
+            if raw_exp and _DATE_RE.match(raw_exp):
+                try:
+                    cand = date.fromisoformat(raw_exp)
+                    if 1990 <= cand.year <= today_ist.year + 25:
+                        expiry_date = cand
+                except ValueError:
+                    expiry_date = None
+
+    if expiry_date is None:
+        return None, None, "unknown", today_ist
+
+    days_left = (expiry_date - today_ist).days
+    w_status: WarrantyStatus = "active" if days_left >= 0 else "expired"
+    return expiry_date.isoformat(), days_left, w_status, today_ist
+
+
+def verify_assess_quotes(
+    quotes: list[AssessQuote],
+    warranty_text: Optional[str],
+) -> tuple[list[AssessQuote], int]:
+    """Keep a quote ONLY if it appears verbatim in warranty_text (ignore case, line breaks, extra spaces)."""
+    if not warranty_text or not warranty_text.strip():
+        return [], len(quotes)
+
+    haystack = normalize_for_quote_match(warranty_text)
+    kept: list[AssessQuote] = []
+    removed = 0
+    seen: set[str] = set()
+
+    for q in quotes:
+        text = (q.quote or "").strip()
+        if not text:
+            removed += 1
+            continue
+        needle = normalize_for_quote_match(text)
+        if needle and needle in haystack:
+            if needle not in seen:
+                seen.add(needle)
+                kept.append(AssessQuote(quote=text, section=_clean_str(q.section)))
+        else:
+            removed += 1
+
+    return kept, removed
+
+
+def build_assessment_response(
+    raw: GeminiAssessOutput,
+    *,
+    warranty_text: Optional[str],
+    warranty_expiry: Optional[str],
+    warranty_days_left: Optional[int],
+    warranty_status: WarrantyStatus,
+    today_ist: date,
+    model_used: str,
+) -> AssessResponse:
+    """Apply deterministic business rules to Gemini's fault assessment output."""
+    has_warranty_text = bool(warranty_text and warranty_text.strip())
+    kept_quotes, removed_count = verify_assess_quotes(raw.quotes, warranty_text)
+
+    verdict: Verdict = (
+        raw.verdict if raw.verdict in _VALID_VERDICTS else "Cannot tell"
+    )
+    reason = (raw.reason or "").strip()
+    if not reason:
+        reason = "Unknown — insufficient information to explain the assessment."
+
+    # Rule: If no warranty text or no quote survives verification, force "Cannot tell"
+    if not has_warranty_text:
+        verdict = "Cannot tell"
+        if "warranty text" not in reason.lower() and "no warranty" not in reason.lower():
+            reason = (
+                "No warranty text is available to verify coverage clauses. " + reason
+            )
+    elif len(kept_quotes) == 0:
+        verdict = "Cannot tell"
+        if "clause" not in reason.lower() and "quote" not in reason.lower():
+            reason = (
+                "No matching warranty clause quote could be verified in the warranty text. "
+                + reason
+            )
+
+    # Rule: If warranty is expired, say so clearly and NEVER return "Potentially covered"
+    if warranty_status == "expired":
+        if verdict == "Potentially covered":
+            verdict = "Cannot tell"
+        if "expir" not in reason.lower():
+            days_ago = abs(warranty_days_left) if warranty_days_left is not None else None
+            expiry_note = (
+                f"Warranty expired on {warranty_expiry} ({days_ago} day{'s' if days_ago != 1 else ''} ago). "
+                if warranty_expiry and days_ago is not None
+                else "Warranty has expired. "
+            )
+            reason = expiry_note + reason
+    elif warranty_status == "unknown":
+        if "unknown" not in reason.lower():
+            reason = "Warranty status is Unknown. " + reason
+
+    missing_evidence = [
+        item.strip()
+        for item in (raw.missingEvidence or [])
+        if item and item.strip()
+    ]
+    if not missing_evidence and verdict == "Cannot tell":
+        missing_evidence = [
+            "Unknown — additional warranty terms or fault evidence may be needed."
+        ]
+
+    return AssessResponse(
+        verdict=verdict,
+        reason=reason,
+        quotes=kept_quotes,
+        missingEvidence=missing_evidence,
+        claimSubject=(raw.claimSubject or "").strip(),
+        claimBody=(raw.claimBody or "").strip(),
+        warrantyExpiry=warranty_expiry,
+        warrantyDaysLeft=warranty_days_left,
+        warrantyStatus=warranty_status,
+        todayIst=today_ist.isoformat(),
+        quotesRemoved=removed_count,
         modelUsed=model_used,
     )

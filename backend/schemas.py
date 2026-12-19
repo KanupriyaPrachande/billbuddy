@@ -108,3 +108,81 @@ class ExtractionResponse(BaseModel):
     serialMismatch: bool = False
     unverifiedQuotesRemoved: int = 0
     modelUsed: str
+
+
+# ---------- Fault Assessment (Step 3) ----------
+
+Verdict = Literal["Potentially covered", "Likely excluded", "Cannot tell"]
+
+
+class AssessQuote(BaseModel):
+    quote: str = Field(
+        description="Exact verbatim quote copied character-for-character from warrantyText. Never paraphrase."
+    )
+    section: Optional[str] = Field(
+        default=None,
+        description="Section heading or clause number if shown in warrantyText, else null.",
+    )
+
+
+class AssessRequest(BaseModel):
+    faultText: str = Field(min_length=1, max_length=4000)
+    faultPhoto: Optional[str] = Field(
+        default=None,
+        description="Optional base64 data URL (data:image/...;base64,...) of the fault photo, max 4 MB decoded.",
+    )
+    clauses: list[WarrantyClause] = Field(default_factory=list)
+    warrantyText: Optional[str] = None
+    warrantyExpiry: Optional[str] = None
+    warrantyStatus: Optional[str] = None
+    # Optional fields used to recalculate expiry & draft accurate claim context
+    purchaseDate: Optional[str] = None
+    warrantyMonths: Optional[int] = None
+    productName: Optional[str] = None
+    brand: Optional[str] = None
+    modelNumber: Optional[str] = None
+    serialNumber: Optional[str] = None
+    invoiceNumber: Optional[str] = None
+    sellerName: Optional[str] = None
+
+
+class GeminiAssessOutput(BaseModel):
+    """Schema passed directly to Gemini structured output for fault assessment."""
+
+    verdict: Verdict = Field(
+        description='Must be exactly one of: "Potentially covered", "Likely excluded", "Cannot tell".'
+    )
+    reason: str = Field(
+        description="Clear, concise explanation grounded only in the provided warrantyText, fault, and warranty status."
+    )
+    quotes: list[AssessQuote] = Field(
+        default_factory=list,
+        description="Supporting quotes copied VERBATIM from warrantyText only. Empty if warrantyText is missing or nothing applies.",
+    )
+    missingEvidence: list[str] = Field(
+        default_factory=list,
+        description='List of missing evidence or facts still needed. Use "Unknown" when something cannot be determined. Never guess.',
+    )
+    claimSubject: str = Field(
+        default="",
+        description="Short professional email subject line for a warranty claim.",
+    )
+    claimBody: str = Field(
+        default="",
+        description="Plain, polite email body for the claim draft. Use 'Unknown' placeholders for missing facts; never invent details.",
+    )
+
+
+class AssessResponse(BaseModel):
+    verdict: Verdict
+    reason: str
+    quotes: list[AssessQuote] = Field(default_factory=list)
+    missingEvidence: list[str] = Field(default_factory=list)
+    claimSubject: str = ""
+    claimBody: str = ""
+    warrantyExpiry: Optional[str] = None
+    warrantyDaysLeft: Optional[int] = None
+    warrantyStatus: WarrantyStatus = "unknown"
+    todayIst: str
+    quotesRemoved: int = 0
+    modelUsed: str

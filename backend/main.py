@@ -9,10 +9,23 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.auth import verify_firebase_token
 from backend.config import get_static_dir
-from backend.facts import build_extraction_response
-from backend.gemini_service import extract_with_gemini
-from backend.pdf_utils import extract_pdf_text, read_and_validate_upload
-from backend.schemas import ExtractionResponse, WarrantyTextSource
+from backend.facts import (
+    build_assessment_response,
+    build_extraction_response,
+    recalculate_warranty_status,
+)
+from backend.gemini_service import assess_fault_with_gemini, extract_with_gemini
+from backend.pdf_utils import (
+    decode_and_validate_image_data_url,
+    extract_pdf_text,
+    read_and_validate_upload,
+)
+from backend.schemas import (
+    AssessRequest,
+    AssessResponse,
+    ExtractionResponse,
+    WarrantyTextSource,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -97,6 +110,77 @@ async def extract_document(
         raw_output,
         warranty_text=final_warranty_text,
         warranty_text_source=warranty_text_source,
+        model_used=model_used,
+    )
+
+
+@app.post("/api/assess", response_model=AssessResponse)
+async def assess_fault(
+    payload: AssessRequest,
+    user: dict = Depends(verify_firebase_token),
+) -> AssessResponse:
+    """Assess a reported fault against warranty clauses/text without reading Firestore."""
+    fault_text = (payload.faultText or "").strip()
+    if not fault_text:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please describe the fault before running the assessment.",
+        )
+
+    fault_photo = None
+    if payload.faultPhoto:
+        fault_photo = decode_and_validate_image_data_url(
+            payload.faultPhoto, "Fault photo"
+        )
+
+    # Recalculate warranty status & days left in code (Asia/Kolkata, month ends handled)
+    (
+        warranty_expiry,
+        warranty_days_left,
+        warranty_status,
+        today_ist,
+    ) = recalculate_warranty_status(
+        purchase_date_str=payload.purchaseDate,
+        warranty_months=payload.warrantyMonths,
+        warranty_expiry_str=payload.warrantyExpiry,
+    )
+
+    product_context = {
+        "productName": payload.productName,
+        "brand": payload.brand,
+        "modelNumber": payload.modelNumber,
+        "serialNumber": payload.serialNumber,
+        "invoiceNumber": payload.invoiceNumber,
+        "sellerName": payload.sellerName,
+        "purchaseDate": payload.purchaseDate,
+    }
+
+    raw_output, model_used = await run_in_threadpool(
+        assess_fault_with_gemini,
+        fault_text=fault_text,
+        fault_photo=fault_photo,
+        clauses=payload.clauses,
+        warranty_text=payload.warrantyText,
+        warranty_status=warranty_status,
+        warranty_expiry=warranty_expiry,
+        warranty_days_left=warranty_days_left,
+        product_context=product_context,
+    )
+
+    logger.info(
+        "Fault assessment completed (model=%s, warrantyStatus=%s, uid_present=%s).",
+        model_used,
+        warranty_status,
+        bool(user.get("uid")),
+    )
+
+    return build_assessment_response(
+        raw_output,
+        warranty_text=payload.warrantyText,
+        warranty_expiry=warranty_expiry,
+        warranty_days_left=warranty_days_left,
+        warranty_status=warranty_status,
+        today_ist=today_ist,
         model_used=model_used,
     )
 
