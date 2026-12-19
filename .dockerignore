@@ -1,0 +1,15 @@
+node_modules
+frontend/node_modules
+frontend/dist
+__pycache__
+**/__pycache__
+*.pyc
+.venv
+venv
+.env
+frontend/.env
+.env.*
+!.env.example
+.git
+.gitignore
+README.md
